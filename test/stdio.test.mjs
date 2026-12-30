@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+
+test('stdio 初始化、工具发现、取消、心跳和真实 CLI 自检', { timeout: 60000 }, async (t) => {
+  const env = { ...process.env };
+  delete env.DEEPSEEK_API_KEY;
+  delete env.DEEPSEEK_MCP_ROOT;
+  const child = spawn(process.execPath, ['src/server.mjs'], { env, windowsHide: true });
+  t.after(() => child.stdin.end());
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const receive = async (id) => {
+    const message = JSON.parse((await lines.next()).value);
+    assert.equal(message.id, id);
+    return message.result;
+  };
+  send(1, 'initialize', { protocolVersion: '2025-11-25' });
+  assert.equal((await receive(1)).serverInfo.name, 'deepseek-mcp-stdio');
+  send(undefined, 'notifications/initialized', {});
+  send(2, 'tools/list');
+  assert.equal((await receive(2)).tools.length, 8);
+  send(3, 'tools/call', { name: 'deepseek_cli_help' });
+  send(4, 'tools/call', { name: 'deepseek_cli_info' });
+  send(undefined, 'notifications/cancelled', { requestId: 4 });
+  send(5, 'ping');
+  assert.deepEqual(await receive(5), {});
+  const help = JSON.parse((await receive(3)).content[0].text);
+  assert.match(help.output, /--approval-policy/);
+  send(6, 'tools/call', { name: 'deepseek_cli_info' });
+  const version = JSON.parse((await receive(6)).content[0].text).version;
+  assert.equal(version, JSON.parse(readFileSync('package.json')).dependencies['@deepseek-ai/dsh']);
+  send(7, 'tools/call', { name: 'deepseek_run_task', arguments: { prompt: 'test' } });
+  const failed = await receive(7);
+  assert.equal(failed.isError, true);
+  assert.equal(JSON.parse(failed.content[0].text).status, 'missing_api_key');
+  child.stdin.end();
+  assert.equal((await once(child, 'exit'))[0], 0);
+});
